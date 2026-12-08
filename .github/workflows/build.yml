@@ -9,18 +9,19 @@ on:
         default: false
   push:
     branches: [main]
-    paths-ignore:
+    paths-ignore: &paths-ignore
       - 'README.md'
       - 'modules/**'
       - '.github/workflows/modules.yml'
   pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'modules/**'
-      - '.github/workflows/modules.yml'
+    paths-ignore: *paths-ignore
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
 
 env:
   KERNEL_REPO: https://android.googlesource.com/kernel/common
@@ -35,6 +36,8 @@ env:
   NDK_VERSION: 27.3.13750724
   KMI: android12-5.10
   KEY_ALIAS: sparrow
+  KBUILD_ARGS: ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1
+  TARGET: aarch64-linux-android
 
 jobs:
   build:
@@ -54,6 +57,9 @@ jobs:
       OTA_URL: ${{ matrix.ota_url }}
       OTA_BOOT_SHA256: ${{ matrix.boot_sha256 }}
       EXPECTED_KERNEL_RELEASE: ${{ matrix.kernel_release }}
+      KSU_DIR: build/ksud
+      KSU_BIN: build/ksud/userspace/ksud/bin/aarch64
+      CARGO_OUT: build/ksud/target/aarch64-linux-android/release
     permissions:
       contents: read
       id-token: write
@@ -73,15 +79,17 @@ jobs:
       - name: Install NDK and build dependencies
         run: |
           sdkmanager --install "ndk;$NDK_VERSION" >/dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          echo "$ANDROID_SDK_ROOT/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          ndk="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+          echo "NDK_LLVM=$ndk/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
+          echo "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bc libelf-dev cpio
 
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
-          targets: aarch64-linux-android
+          targets: ${{ env.TARGET }}
 
       - name: Cache OTA kernel headers
         uses: actions/cache@v6
@@ -101,7 +109,6 @@ jobs:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
-          set -euo pipefail
           mkdir -p build/sign
           printf '%s' "$KEYSTORE_B64" | base64 -d > build/sign/key.p12
           keytool -exportcert -keystore build/sign/key.p12 -storetype PKCS12 \
@@ -127,7 +134,6 @@ jobs:
       - name: Fetch kernel source
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
           git init -q build/linux
           git -C build/linux remote add origin "$KERNEL_REPO"
           git -C build/linux fetch -q --depth 1 origin "$KERNEL_TAG"
@@ -140,7 +146,7 @@ jobs:
         run: test "$(cat build/linux/.kernel-commit)" = "$KERNEL_COMMIT"
 
       - name: Save kernel source
-        if: steps.kernel-cache.outputs.cache-hit != 'true' && matrix.firmware == '5.15.7-b9111'
+        if: steps.kernel-cache.outputs.cache-hit != 'true' && strategy.job-index == 0
         uses: actions/cache/save@v6
         with:
           path: build/linux
@@ -148,7 +154,6 @@ jobs:
 
       - name: Overlay device headers
         run: |
-          set -euo pipefail
           tar -C build/linux -xf build/kheaders.tar.xz
           cp build/kernel.config build/linux/.config
           release="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' build/linux/include/generated/utsrelease.h)"
@@ -157,17 +162,13 @@ jobs:
           echo "KERNEL_RELEASE=$release" >> "$GITHUB_ENV"
 
       - name: Configure kernel
+        working-directory: build/linux
         run: |
-          set -euo pipefail
-          cd build/linux
-          arch=(ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1)
-          make -s "${arch[@]}" syncconfig </dev/null
+          make -s $KBUILD_ARGS syncconfig </dev/null
           for flag in CONFIG_MODULES=y CONFIG_LTO_CLANG_FULL=y CONFIG_CFI_CLANG=y CONFIG_CFI_CLANG_SHADOW=y; do
             grep -qx "$flag" include/config/auto.conf
           done
-          make -s "${arch[@]}" prepare </dev/null
-          make -s "${arch[@]}" modules_prepare </dev/null
-          make -s "${arch[@]}" scripts </dev/null
+          make -s $KBUILD_ARGS prepare modules_prepare scripts </dev/null
           scripts/selinux/genheaders/genheaders security/selinux/flask.h security/selinux/av_permissions.h
           tar -C . -xf ../kheaders.tar.xz
           grep -qx '#define TSK_STACK_CANARY 1744 ' include/generated/asm-offsets.h
@@ -178,56 +179,64 @@ jobs:
         with:
           repository: ${{ env.MANAGER_REPO }}
           ref: refs/tags/${{ env.KSU_TAG }}
-          path: build/ksud
+          path: ${{ env.KSU_DIR }}
           persist-credentials: false
 
       - name: Patch ksud
-        run: |
-          git -C build/ksud apply "$GITHUB_WORKSPACE/patches/ksud.patch"
+        run: git -C "$KSU_DIR" apply "$GITHUB_WORKSPACE/patches/ksud.patch"
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: build/ksud
+          workspaces: ${{ env.KSU_DIR }}
 
       - name: Build kernel module
         run: |
-          set -euo pipefail
-          make -C build/linux M="$PWD/build/ksud/kernel" src="$PWD/build/ksud/kernel" \
-            ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 CONFIG_KSU=m \
+          make -C build/linux M="$PWD/$KSU_DIR/kernel" src="$PWD/$KSU_DIR/kernel" \
+            $KBUILD_ARGS CONFIG_KSU=m \
             KSU_GIT_VERSION_VALID=1 KSU_GIT_VERSION="$((KSU_VERSION_CODE - 30000))" \
             KSU_EXPECTED_SIZE="$KSU_EXPECTED_SIZE" KSU_EXPECTED_HASH="$KSU_EXPECTED_HASH" \
             -j"$(nproc)" </dev/null
-          module=build/ksud/kernel/kernelsu.ko
+          module="$KSU_DIR/kernel/kernelsu.ko"
           test "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$KERNEL_RELEASE"
-          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug "$module"
-          install -m 0644 "$module" "build/ksud/userspace/ksud/bin/aarch64/${KMI}_kernelsu.ko"
+          "$NDK_LLVM/bin/llvm-strip" --strip-debug "$module"
+          install -m 0644 "$module" "$KSU_BIN/${KMI}_kernelsu.ko"
+
+      - name: Build ksuinit
+        run: |
+          clang="$NDK_LLVM/bin/${TARGET}26-clang"
+          builtins="$("$clang" --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
+          test -f "$builtins"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
+          export CC_aarch64_linux_android="$clang"
+          export AR_aarch64_linux_android="$NDK_LLVM/bin/llvm-ar"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$builtins"
+          cargo build --locked --release --target "$TARGET" \
+            --manifest-path "$KSU_DIR/Cargo.toml" --package ksuinit
+          install -m 0755 "$CARGO_OUT/ksuinit" "$KSU_BIN/ksuinit"
 
       - name: Build ksud
         run: |
-          set -euo pipefail
-          ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk_bin/aarch64-linux-android31-clang"
-          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android31-clang"
-          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
-          export RANLIB_aarch64_linux_android="$ndk_bin/llvm-ranlib"
-          export LIBCLANG_PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/musl/lib"
-          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-          
-          cargo build --locked --release --target aarch64-linux-android \
-            --manifest-path build/ksud/userspace/ksud/Cargo.toml
+          clang="$NDK_LLVM/bin/${TARGET}31-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
+          export CC_aarch64_linux_android="$clang"
+          export AR_aarch64_linux_android="$NDK_LLVM/bin/llvm-ar"
+          export RANLIB_aarch64_linux_android="$NDK_LLVM/bin/llvm-ranlib"
+          export LIBCLANG_PATH="$NDK_LLVM/musl/lib"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$NDK_LLVM/sysroot"
+          cargo build --locked --release --target "$TARGET" \
+            --manifest-path "$KSU_DIR/userspace/ksud/Cargo.toml"
 
       - name: Repack manager
         env:
           GH_TOKEN: ${{ github.token }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: |
-          set -euo pipefail
-          mkdir -p build/out build/ksud/manager/app/build/outputs/apk/release
+          apk_dir="$KSU_DIR/manager/app/build/outputs/apk/release"
+          mkdir -p build/out "$apk_dir"
           gh release download "$KSU_TAG" --repo "$MANAGER_REPO" --pattern "$MANAGER_ASSET" --dir build
           echo "$MANAGER_SHA256  build/$MANAGER_ASSET" | sha256sum -c -
-          cp "build/$MANAGER_ASSET" \
-            "build/ksud/manager/app/build/outputs/apk/release/KernelSU_${KSU_TAG}_${KSU_VERSION_CODE}-release.apk"
-          cd build/ksud
+          cp "build/$MANAGER_ASSET" "$apk_dir/KernelSU_${KSU_TAG}_${KSU_VERSION_CODE}-release.apk"
+          cd "$KSU_DIR"
           python3 repack_apk.py repack \
             -b release -t release -a arm64-v8a \
             -K "$GITHUB_WORKSPACE/build/sign/key.p12" -A "$KEY_ALIAS" \
@@ -235,16 +244,39 @@ jobs:
             -n "KernelSU_${KSU_TAG}_${KSU_VERSION_CODE}-sparrow-${KERNEL_RELEASE}" \
             -o "$GITHUB_WORKSPACE/build/out" --strip
 
+      - name: Collect binaries
+        run: |
+          "$NDK_LLVM/bin/llvm-strip" -o "build/out/ksud-$KERNEL_RELEASE" "$CARGO_OUT/ksud"
+          "$NDK_LLVM/bin/llvm-strip" -o "build/out/ksuinit-$KERNEL_RELEASE" "$CARGO_OUT/ksuinit"
+          install -m 0644 "$KSU_BIN/${KMI}_kernelsu.ko" "build/out/${KMI}_kernelsu-$KERNEL_RELEASE.ko"
+
       - uses: actions/upload-artifact@v7
         with:
-          name: kernelsu-sparrow-${{ matrix.firmware }}
           path: build/out/*.apk
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/out/ksud-${{ env.KERNEL_RELEASE }}
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/out/ksuinit-${{ env.KERNEL_RELEASE }}
+          archive: false
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: build/out/${{ env.KMI }}_kernelsu-${{ env.KERNEL_RELEASE }}.ko
           archive: false
           if-no-files-found: error
 
       - uses: actions/attest@v4
         with:
-          subject-path: build/out/*.apk
+          subject-path: build/out/*
 
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.publish
@@ -255,7 +287,6 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: '*.apk'
           merge-multiple: true
           path: dist
 
@@ -267,8 +298,8 @@ jobs:
           body: |
             > [!IMPORTANT]
             > Please check [supported firmwares](https://github.com/aeongdesu/KernelSU_Sparrow#supported-firmwares) to match your current firmware's kernel
-            
+
             KernelSU ${{ env.KSU_VERSION_NAME }} repacked for sparrow
-          files: dist/*.apk
+          files: dist/*
           fail_on_unmatched_files: true
           overwrite_files: true
