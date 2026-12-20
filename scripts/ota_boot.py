@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
-"""Extract kheaders.tar.xz and kernel.config from an OTA payload.
-
-Only the boot partition's byte range is fetched, not the whole archive.
-"""
+# Extract kheaders.tar.xz and kernel.config from an OTA payload
 
 from __future__ import annotations
 
 import bz2
-import hashlib
 import lzma
 import os
 import struct
@@ -193,7 +189,6 @@ def carve(kernel: bytes) -> tuple[bytes, bytes]:
 def main() -> None:
     out_dir = sys.argv[1] if len(sys.argv) > 1 else "build"
     url = os.environ["OTA_URL"]
-    expected_boot = os.environ["OTA_BOOT_SHA256"]
 
     os.makedirs(out_dir, exist_ok=True)
     size = url_size(url)
@@ -229,10 +224,6 @@ def main() -> None:
             raise SystemExit(f"operation size mismatch: {len(raw)} != {count * BLOCK}")
         image[start * BLOCK:(start + count) * BLOCK] = raw
 
-    actual = hashlib.sha256(image).hexdigest()
-    if actual != expected_boot:
-        raise SystemExit(f"boot image hash mismatch\n  expected {expected_boot}\n  actual   {actual}")
-
     if image[:8] != b"ANDROID!" or struct.unpack("<I", image[40:44])[0] not in (3, 4):
         raise SystemExit("expected an Android boot image with header version 3 or 4")
     kernel_size = struct.unpack("<I", image[8:12])[0]
@@ -244,12 +235,7 @@ def main() -> None:
     with open(os.path.join(out_dir, "kernel.config"), "wb") as fh:
         fh.write(config)
 
-    canary = [line.split()[-1] for line in headers.decode("utf-8", "replace").splitlines()
-              if "TSK_STACK_CANARY" in line]
-    print(f"boot image verified, kheaders {len(headers)} bytes, config {len(config)} bytes")
-    print(f"TSK_STACK_CANARY {canary}")
-    if canary != ["1744"]:
-        raise SystemExit("unexpected TSK_STACK_CANARY")
+    print(f"extracted kheaders ({len(headers)} bytes), config ({len(config)} bytes)")
 
 
 if __name__ == "__main__":

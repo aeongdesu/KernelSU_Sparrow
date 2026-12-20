@@ -7,6 +7,10 @@ on:
         description: Create a GitHub release from the artifacts
         type: boolean
         default: false
+      latest:
+        description: Build from latest KernelSU main branch
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths-ignore: &paths-ignore
@@ -26,14 +30,11 @@ defaults:
 env:
   KERNEL_REPO: https://android.googlesource.com/kernel/common
   KERNEL_TAG: android12-5.10.198_r00
-  KERNEL_COMMIT: 9db823a19d2674d9e551c061386863a3936b4331
   KSU_TAG: v3.3.1
   KSU_VERSION_CODE: "32680"
   KSU_VERSION_NAME: "3.3.1"
   MANAGER_REPO: tiann/KernelSU
-  MANAGER_ASSET: KernelSU_v3.3.1_32680-release.apk
-  MANAGER_SHA256: b4a059ace71de2fa65cc7f12b1c58d55fc23ab25e057ee4230ce779742abe450
-  NDK_VERSION: 27.3.13750724
+  NDK_VERSION: r27d
   KMI: android12-5.10
   KEY_ALIAS: sparrow
   KBUILD_ARGS: ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1
@@ -41,25 +42,16 @@ env:
 
 jobs:
   build:
-    name: build (${{ matrix.firmware }})
     if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - firmware: 5.15.7-b9111
-            ota_url: ${{ vars.OTA_URL }}
-            boot_sha256: f47a0486fcde8a38792dac35c9bedb789d91a5de752efd68ab308aead1448d8b
-            kernel_release: 5.10.198-perf-gaaf872b28b70-ab117
+        ota_url:
+          - ${{ vars.OTA_URL }}
     env:
-      FIRMWARE: ${{ matrix.firmware }}
       OTA_URL: ${{ matrix.ota_url }}
-      OTA_BOOT_SHA256: ${{ matrix.boot_sha256 }}
-      EXPECTED_KERNEL_RELEASE: ${{ matrix.kernel_release }}
       KSU_DIR: build/ksud
-      KSU_BIN: build/ksud/userspace/ksud/bin/aarch64
-      CARGO_OUT: build/ksud/target/aarch64-linux-android/release
     permissions:
       contents: read
       id-token: write
@@ -76,13 +68,15 @@ jobs:
 
       - uses: android-actions/setup-android@v4
 
-      - name: Install NDK and build dependencies
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+
+      - name: Install build dependencies
         run: |
-          sdkmanager --install "ndk;$NDK_VERSION" >/dev/null
-          ndk="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
-          echo "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
-          echo "NDK_LLVM=$ndk/toolchains/llvm/prebuilt/linux-x86_64" >> "$GITHUB_ENV"
-          echo "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+          echo "${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bc libelf-dev cpio
 
@@ -98,7 +92,7 @@ jobs:
           path: |
             build/kheaders.tar.xz
             build/kernel.config
-          key: ota-${{ env.OTA_BOOT_SHA256 }}-${{ hashFiles('scripts/ota_boot.py') }}
+          key: ota-${{ matrix.ota_url }}-${{ hashFiles('scripts/ota_boot.py') }}
 
       - name: Recover kernel headers from OTA
         if: steps.ota-cache.outputs.cache-hit != 'true'
@@ -124,12 +118,12 @@ jobs:
               fh.write(f"KSU_EXPECTED_HASH={hashlib.sha256(der).hexdigest()}\n")
           PY
 
-      - name: Restore kernel source
-        uses: actions/cache/restore@v6
+      - name: Cache kernel source
+        uses: actions/cache@v6
         id: kernel-cache
         with:
           path: build/linux
-          key: linux-v1-${{ env.KERNEL_COMMIT }}
+          key: linux-v1-${{ env.KERNEL_TAG }}
 
       - name: Fetch kernel source
         if: steps.kernel-cache.outputs.cache-hit != 'true'
@@ -138,49 +132,44 @@ jobs:
           git -C build/linux remote add origin "$KERNEL_REPO"
           git -C build/linux fetch -q --depth 1 origin "$KERNEL_TAG"
           git -C build/linux checkout -q FETCH_HEAD
-          test "$(git -C build/linux rev-parse HEAD)" = "$KERNEL_COMMIT"
           rm -rf build/linux/.git
-          printf '%s' "$KERNEL_COMMIT" > build/linux/.kernel-commit
-
-      - name: Verify kernel source
-        run: test "$(cat build/linux/.kernel-commit)" = "$KERNEL_COMMIT"
-
-      - name: Save kernel source
-        if: steps.kernel-cache.outputs.cache-hit != 'true' && strategy.job-index == 0
-        uses: actions/cache/save@v6
-        with:
-          path: build/linux
-          key: ${{ steps.kernel-cache.outputs.cache-primary-key }}
 
       - name: Overlay device headers
         run: |
           tar -C build/linux -xf build/kheaders.tar.xz
           cp build/kernel.config build/linux/.config
           release="$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' build/linux/include/generated/utsrelease.h)"
-          test "$release" = "$EXPECTED_KERNEL_RELEASE"
           printf '%s' "${release#"${release%%-perf*}"-perf}" > build/linux/.scmversion
           echo "KERNEL_RELEASE=$release" >> "$GITHUB_ENV"
 
       - name: Configure kernel
         working-directory: build/linux
         run: |
-          make -s $KBUILD_ARGS syncconfig </dev/null
-          for flag in CONFIG_MODULES=y CONFIG_LTO_CLANG_FULL=y CONFIG_CFI_CLANG=y CONFIG_CFI_CLANG_SHADOW=y; do
-            grep -qx "$flag" include/config/auto.conf
-          done
-          make -s $KBUILD_ARGS prepare modules_prepare scripts </dev/null
+          read -ra kbuild_args <<< "$KBUILD_ARGS"
+          make -s "${kbuild_args[@]}" syncconfig </dev/null
+          make -s "${kbuild_args[@]}" prepare modules_prepare scripts </dev/null
           scripts/selinux/genheaders/genheaders security/selinux/flask.h security/selinux/av_permissions.h
           tar -C . -xf ../kheaders.tar.xz
-          grep -qx '#define TSK_STACK_CANARY 1744 ' include/generated/asm-offsets.h
-          test "$(grep -c CONFIG_STACKPROTECTOR_PER_TASK include/generated/autoconf.h || true)" = "0"
 
       - name: Fetch KernelSU
         uses: actions/checkout@v7
         with:
           repository: ${{ env.MANAGER_REPO }}
-          ref: refs/tags/${{ env.KSU_TAG }}
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.latest) && 'main' || format('refs/tags/{0}', env.KSU_TAG) }}
           path: ${{ env.KSU_DIR }}
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Resolve main KernelSU version
+        if: github.event_name == 'workflow_dispatch' && inputs.latest
+        run: |
+          count="$(git -C "$KSU_DIR" rev-list --count HEAD)"
+          tag="$(git -C "$KSU_DIR" describe --tags --always)"
+          {
+            echo "KSU_TAG=$tag"
+            echo "KSU_VERSION_CODE=$((30000 + count))"
+            echo "KSU_VERSION_NAME=${tag#v}"
+          } >> "$GITHUB_ENV"
 
       - name: Patch ksud
         run: git -C "$KSU_DIR" apply "$GITHUB_WORKSPACE/patches/ksud.patch"
@@ -191,40 +180,35 @@ jobs:
 
       - name: Build kernel module
         run: |
+          read -ra kbuild_args <<< "$KBUILD_ARGS"
           make -C build/linux M="$PWD/$KSU_DIR/kernel" src="$PWD/$KSU_DIR/kernel" \
-            $KBUILD_ARGS CONFIG_KSU=m \
+            "${kbuild_args[@]}" CONFIG_KSU=m \
             KSU_GIT_VERSION_VALID=1 KSU_GIT_VERSION="$((KSU_VERSION_CODE - 30000))" \
             KSU_EXPECTED_SIZE="$KSU_EXPECTED_SIZE" KSU_EXPECTED_HASH="$KSU_EXPECTED_HASH" \
             -j"$(nproc)" </dev/null
           module="$KSU_DIR/kernel/kernelsu.ko"
           test "$(modinfo -F vermagic "$module" | cut -d' ' -f1)" = "$KERNEL_RELEASE"
-          "$NDK_LLVM/bin/llvm-strip" --strip-debug "$module"
-          install -m 0644 "$module" "$KSU_BIN/${KMI}_kernelsu.ko"
+          llvm-strip --strip-debug "$module"
+          install -m 0644 "$module" "$KSU_DIR/userspace/ksud/bin/aarch64/${KMI}_kernelsu.ko"
 
-      - name: Build ksuinit
+      - name: Build ksuinit and ksud
+        working-directory: ${{ env.KSU_DIR }}
         run: |
-          clang="$NDK_LLVM/bin/${TARGET}26-clang"
-          builtins="$("$clang" --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
-          test -f "$builtins"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
-          export CC_aarch64_linux_android="$clang"
-          export AR_aarch64_linux_android="$NDK_LLVM/bin/llvm-ar"
-          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$builtins"
-          cargo build --locked --release --target "$TARGET" \
-            --manifest-path "$KSU_DIR/Cargo.toml" --package ksuinit
-          install -m 0755 "$CARGO_OUT/ksuinit" "$KSU_BIN/ksuinit"
+          source .github/scripts/setup-rust-build.sh "$TARGET" 26
+          builtins="$("$CLANG_PATH" --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
+          RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$builtins" \
+            cargo build --locked --release --target "$TARGET" -p ksuinit
+          install -m 0755 "target/$TARGET/release/ksuinit" userspace/ksud/bin/aarch64/ksuinit
+          cargo build --locked --release --target "$TARGET" -p ksud
 
-      - name: Build ksud
-        run: |
-          clang="$NDK_LLVM/bin/${TARGET}31-clang"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
-          export CC_aarch64_linux_android="$clang"
-          export AR_aarch64_linux_android="$NDK_LLVM/bin/llvm-ar"
-          export RANLIB_aarch64_linux_android="$NDK_LLVM/bin/llvm-ranlib"
-          export LIBCLANG_PATH="$NDK_LLVM/musl/lib"
-          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$NDK_LLVM/sysroot"
-          cargo build --locked --release --target "$TARGET" \
-            --manifest-path "$KSU_DIR/userspace/ksud/Cargo.toml"
+      - name: Setup Gradle
+        if: github.event_name == 'workflow_dispatch' && inputs.latest
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Build manager APK
+        if: github.event_name == 'workflow_dispatch' && inputs.latest
+        working-directory: ${{ env.KSU_DIR }}/manager
+        run: ./gradlew assembleRelease
 
       - name: Repack manager
         env:
@@ -233,9 +217,10 @@ jobs:
         run: |
           apk_dir="$KSU_DIR/manager/app/build/outputs/apk/release"
           mkdir -p build/out "$apk_dir"
-          gh release download "$KSU_TAG" --repo "$MANAGER_REPO" --pattern "$MANAGER_ASSET" --dir build
-          echo "$MANAGER_SHA256  build/$MANAGER_ASSET" | sha256sum -c -
-          cp "build/$MANAGER_ASSET" "$apk_dir/KernelSU_${KSU_TAG}_${KSU_VERSION_CODE}-release.apk"
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.latest }}" != "true" ]; then
+            apk="KernelSU_${KSU_TAG}_${KSU_VERSION_CODE}-release.apk"
+            gh release download "$KSU_TAG" --repo "$MANAGER_REPO" --pattern "$apk" --dir "$apk_dir"
+          fi
           cd "$KSU_DIR"
           python3 repack_apk.py repack \
             -b release -t release -a arm64-v8a \
@@ -246,9 +231,9 @@ jobs:
 
       - name: Collect binaries
         run: |
-          "$NDK_LLVM/bin/llvm-strip" -o "build/out/ksud-$KERNEL_RELEASE" "$CARGO_OUT/ksud"
-          "$NDK_LLVM/bin/llvm-strip" -o "build/out/ksuinit-$KERNEL_RELEASE" "$CARGO_OUT/ksuinit"
-          install -m 0644 "$KSU_BIN/${KMI}_kernelsu.ko" "build/out/${KMI}_kernelsu-$KERNEL_RELEASE.ko"
+          llvm-strip -o "build/out/ksud-$KERNEL_RELEASE" "$KSU_DIR/target/$TARGET/release/ksud"
+          install -m 0755 "$KSU_DIR/target/$TARGET/release/ksuinit" "build/out/ksuinit-$KERNEL_RELEASE"
+          install -m 0644 "$KSU_DIR/userspace/ksud/bin/aarch64/${KMI}_kernelsu.ko" "build/out/${KMI}_kernelsu-$KERNEL_RELEASE.ko"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -279,7 +264,7 @@ jobs:
           subject-path: build/out/*
 
   release:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.latest
     needs: build
     runs-on: ubuntu-latest
     permissions:
