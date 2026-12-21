@@ -1,6 +1,6 @@
 id=dfroot_boot_helper
 name=DFRoot boot helper
-version=v3
-versionCode=3
+version=v1
+versionCode=1
 author=aeongdesu
-description=allow df.root on boot, then reparse it as a normal app after boot
+description=Allows df.root to run on boot on PICO OS via ProcessIntercept DeviceOwner UID match

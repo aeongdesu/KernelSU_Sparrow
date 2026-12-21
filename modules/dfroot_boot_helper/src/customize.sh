@@ -1,12 +1,31 @@
 #!/system/bin/sh
+DO_XML="/data/system/device_owner_2.xml"
+BAK="/data/adb/.pico_dfroot_boot_do.orig.xml"
+PKG="df.root"
+COMP="$PKG/$PKG.BootReceiver"
 
-. "$MODPATH/common.sh"
+ui_print "- Configuring PICO ProcessIntercept boot allow for $PKG"
 
-pm path "$PVR_PKG" >/dev/null 2>&1 || abort "! Install DFRoot first, wait how..?"
-pvr_snapshot
-[ "$PVR_BOOT" = 0 ] || abort "! Enable \"Start root on boot\" in DFRoot first"
+if [ ! -f "$BAK" ] && [ -f "$DO_XML" ]; then
+  if ! grep -q "$COMP" "$DO_XML" 2>/dev/null; then
+    cp -a "$DO_XML" "$BAK"
+    chmod 600 "$BAK"
+  fi
+fi
 
-sh "$MODPATH/apply.sh" || abort "! Failed to write the PICO VR whitelist entry"
+{
+  printf '<?xml version="1.0" encoding="utf-8" standalone="yes" ?>\n'
+  printf '<root>\n'
+  printf '    <device-owner component="%s" />\n' "$COMP"
+  printf '    <device-owner-context userId="0" />\n'
+  printf '    <policy-engine-migration migratedToPolicyEngine="true" migratedPostUpgrade="true" />\n'
+  printf '</root>\n'
+} > "${DO_XML}.tmp"
 
-ui_print "- Whitelisted $PVR_PKG for boot start"
-ui_print "- Reboot to apply"
+chown 1000:1000 "${DO_XML}.tmp"
+chmod 600 "${DO_XML}.tmp"
+chcon u:object_r:system_data_file:s0 "${DO_XML}.tmp" 2>/dev/null || true
+mv -f "${DO_XML}.tmp" "$DO_XML"
+
+set_perm "$MODPATH/uninstall.sh" 0 0 0755
+ui_print "- Done (reboot to apply)"
