@@ -30,9 +30,9 @@ defaults:
 env:
   KERNEL_REPO: https://android.googlesource.com/kernel/common
   KERNEL_TAG: android12-5.10.198_r00
-  KSU_TAG: v3.3.1
-  KSU_VERSION_CODE: "32680"
-  KSU_VERSION_NAME: "3.3.1"
+  KSU_TAG: v3.3.2
+  KSU_VERSION_CODE: "32767"
+  KSU_VERSION_NAME: "3.3.2"
   MANAGER_REPO: tiann/KernelSU
   NDK_VERSION: r27d
   KMI: android12-5.10
